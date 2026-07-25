@@ -37,6 +37,11 @@ interface ModelInfo {
   current: string;
   currentLabel: string;
   options: ModelOption[];
+  // Effort toggle (Opus 5). Older relays omit these — treat as absent.
+  effort?: string;
+  effortLabel?: string;
+  effortOptions?: ModelOption[];
+  effortSupportedBy?: string[];
 }
 
 type ScreenState =
@@ -96,8 +101,10 @@ export default function SettingsScreen() {
     }, [load]),
   );
 
-  const applySwitch = useCallback(
-    async (opt: ModelOption) => {
+  // Generic apply used by both the model and effort pickers — they hit
+  // different relay endpoints with the same request/response shape.
+  const applyChange = useCallback(
+    async (endpoint: string, payload: Record<string, string>, opt: ModelOption, noun: string) => {
       const creds = await readCreds();
       if (!creds) {
         setNotice({ kind: 'err', text: 'Relay not configured.' });
@@ -106,34 +113,34 @@ export default function SettingsScreen() {
       setSwitching(opt.id);
       setNotice(null);
       try {
-        const res = await fetch(`${creds.url}/phone/set-model`, {
+        const res = await fetch(`${creds.url}${endpoint}`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${creds.token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: opt.id }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json().catch(() => ({}));
 
         if (res.status === 409 && data.gated) {
-          setNotice({ kind: 'warn', text: `Host CLI gated the switch (needs a direct DB write). Nano still on the old model.` });
+          setNotice({ kind: 'warn', text: `Host CLI gated the change (needs a direct DB write). Nano unchanged.` });
         } else if (res.ok && data.changed === false) {
           setNotice({ kind: 'ok', text: `Already on ${opt.label}.` });
         } else if (res.ok && data.ok) {
-          setNotice({ kind: 'ok', text: `Switched to ${opt.label}. Nano is restarting — back in ~30s.` });
+          setNotice({ kind: 'ok', text: `${noun} set to ${opt.label}. Nano is restarting — back in ~30s.` });
         } else {
-          setNotice({ kind: 'err', text: data.error || `Switch failed (HTTP ${res.status}).` });
+          setNotice({ kind: 'err', text: data.error || `Change failed (HTTP ${res.status}).` });
         }
       } catch (e: unknown) {
         setNotice({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
       } finally {
         setSwitching(null);
-        // Refresh current model after a beat so the UI reflects the new state.
+        // Refresh current state after a beat so the UI reflects the new value.
         setTimeout(() => load(), 1500);
       }
     },
     [load],
   );
 
-  const confirmSwitch = useCallback(
+  const confirmModel = useCallback(
     (opt: ModelOption, current: string) => {
       if (opt.id === current) return;
       Alert.alert(
@@ -141,11 +148,26 @@ export default function SettingsScreen() {
         'This changes Nano’s model and restarts it. Nano will be offline for ~30 seconds.',
         [
           { text: 'Cancel', style: 'cancel' },
-          { text: `Switch to ${opt.label}`, style: 'destructive', onPress: () => applySwitch(opt) },
+          { text: `Switch to ${opt.label}`, style: 'destructive', onPress: () => applyChange('/phone/set-model', { model: opt.id }, opt, 'Model') },
         ],
       );
     },
-    [applySwitch],
+    [applyChange],
+  );
+
+  const confirmEffort = useCallback(
+    (opt: ModelOption, current: string) => {
+      if (opt.id === current) return;
+      Alert.alert(
+        `Set effort to ${opt.label}?`,
+        'This changes Nano’s reasoning effort and restarts it. Nano will be offline for ~30 seconds.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: `Set ${opt.label}`, style: 'destructive', onPress: () => applyChange('/phone/set-effort', { effort: opt.id }, opt, 'Effort') },
+        ],
+      );
+    },
+    [applyChange],
   );
 
   return (
@@ -204,7 +226,7 @@ export default function SettingsScreen() {
                     key={opt.id}
                     activeOpacity={isCurrent ? 1 : 0.6}
                     disabled={isCurrent || switching !== null}
-                    onPress={() => confirmSwitch(opt, state.info.current)}
+                    onPress={() => confirmModel(opt, state.info.current)}
                     style={[s.optRow, i > 0 && s.optRowBorder]}
                   >
                     <View style={s.optLeft}>
@@ -229,6 +251,46 @@ export default function SettingsScreen() {
               Switching restarts Nano (~30s offline). Model changes apply immediately on the
               next turn. Pull down to refresh.
             </Text>
+
+            {state.info.effortOptions && state.info.effortOptions.length > 0 && (
+              <>
+                <Text style={s.sectionTitle}>EFFORT · OPUS 5</Text>
+                <View style={s.card}>
+                  {state.info.effortOptions.map((opt, i) => {
+                    const isCurrent = opt.id === (state.info.effort ?? '');
+                    const isBusy = switching === opt.id;
+                    return (
+                      <TouchableOpacity
+                        key={opt.id || 'default'}
+                        activeOpacity={isCurrent ? 1 : 0.6}
+                        disabled={isCurrent || switching !== null}
+                        onPress={() => confirmEffort(opt, state.info.effort ?? '')}
+                        style={[s.optRow, i > 0 && s.optRowBorder]}
+                      >
+                        <View style={s.optLeft}>
+                          <View style={[s.radio, isCurrent && s.radioOn]}>
+                            {isCurrent && <View style={s.radioDot} />}
+                          </View>
+                          <Text style={[s.optLabel, isCurrent && s.optLabelCurrent]}>{opt.label}</Text>
+                        </View>
+                        {isBusy ? (
+                          <ActivityIndicator color="#00d4ff" size="small" />
+                        ) : isCurrent ? (
+                          <Text style={s.currentTag}>CURRENT</Text>
+                        ) : (
+                          <Text style={s.chevron}>›</Text>
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                <Text style={s.footnote}>
+                  Effort trades speed and cost against depth. It only applies when Nano is on
+                  Opus 5 — other models ignore it. “Default” uses Anthropic’s baseline.
+                </Text>
+              </>
+            )}
           </>
         )}
       </ScrollView>
