@@ -1,9 +1,14 @@
 /**
- * Settings — switch Nano's model on demand.
+ * Settings — switch Nano's model, tune effort, and control the service.
  *
  * Reads the current model and available options from the relay's
  * GET /phone/model, and applies a switch via POST /phone/set-model
  * (host-side `ncl groups config update` + restart — un-gated as owner).
+ *
+ * System control (POST /phone/kill, POST /phone/restart-service) lets you
+ * unstick a frozen turn or reboot the whole NanoClaw service from the phone.
+ * It renders even when the model read fails — that's exactly when Nano is
+ * most likely wedged and you need the panic buttons.
  *
  * Reuses SecureStore settings from My Browser (browser_relay_url /
  * browser_relay_token). React-19 safe: no defaultProps anywhere.
@@ -50,6 +55,8 @@ type ScreenState =
   | { phase: 'error'; message: string }
   | { phase: 'data'; info: ModelInfo };
 
+type Notice = { kind: 'ok' | 'warn' | 'err'; text: string } | null;
+
 // ─── Fetch ──────────────────────────────────────────────────────────────────
 
 async function readCreds(): Promise<{ url: string; token: string } | null> {
@@ -82,7 +89,8 @@ export default function SettingsScreen() {
   const [state, setState] = useState<ScreenState>({ phase: 'loading' });
   const [refreshing, setRefreshing] = useState(false);
   const [switching, setSwitching] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+  const [acting, setActing] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice>(null);
 
   const load = useCallback(async (manual = false) => {
     if (manual) setRefreshing(true);
@@ -170,6 +178,128 @@ export default function SettingsScreen() {
     [applyChange],
   );
 
+  // System-control actions (kill current turn / reboot service). These take no
+  // payload and report via the shared notice banner. They do NOT depend on a
+  // successful model read, so the panel stays usable when Nano is wedged.
+  const runAction = useCallback(async (endpoint: string, label: string) => {
+    const creds = await readCreds();
+    if (!creds) {
+      setNotice({ kind: 'err', text: 'Relay not configured.' });
+      return;
+    }
+    setActing(endpoint);
+    setNotice(null);
+    try {
+      const res = await fetch(`${creds.url}${endpoint}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${creds.token}`, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 404) {
+        setNotice({ kind: 'warn', text: 'Relay is an older build without system-control support. Redeploy the relay.' });
+      } else if (res.ok && data.ok) {
+        setNotice({ kind: 'ok', text: data.note || `${label} done.` });
+      } else {
+        setNotice({ kind: 'err', text: data.error || `${label} failed (HTTP ${res.status}).` });
+      }
+    } catch (e: unknown) {
+      setNotice({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setActing(null);
+      // Model/effort may have changed state; refresh after a beat.
+      setTimeout(() => load(), 2000);
+    }
+  }, [load]);
+
+  const confirmKill = useCallback(() => {
+    Alert.alert(
+      'Restart Nano?',
+      'Kills Nano’s current turn and respawns it. Use this if Nano is stuck or unresponsive. Any in-progress reply is lost; Nano comes back on the next message (~30s). Other agents are unaffected.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Restart Nano', style: 'destructive', onPress: () => runAction('/phone/kill', 'Nano restart') },
+      ],
+    );
+  }, [runAction]);
+
+  const confirmRestartService = useCallback(() => {
+    Alert.alert(
+      'Reboot NanoClaw service?',
+      'Restarts the whole NanoClaw service on the server — Nano AND every other agent (worker, browser-bots, etc.) bounce together. Use only if a plain “Restart Nano” didn’t clear it. Back in ~30–60s.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Reboot service', style: 'destructive', onPress: () => runAction('/phone/restart-service', 'Service reboot') },
+      ],
+    );
+  }, [runAction]);
+
+  // Shared across the 'data' and 'error' branches so the panic buttons survive
+  // a failed model read.
+  const systemControl = (
+    <>
+      <Text style={s.sectionTitle}>SYSTEM CONTROL</Text>
+      <View style={s.card}>
+        <TouchableOpacity
+          activeOpacity={0.6}
+          disabled={acting !== null}
+          onPress={confirmKill}
+          style={s.actionRow}
+        >
+          <View style={s.actionLeft}>
+            <Text style={s.actionIcon}>⟳</Text>
+            <View style={s.actionText}>
+              <Text style={s.actionLabel}>Restart Nano</Text>
+              <Text style={s.actionSub}>Kill the current turn & respawn</Text>
+            </View>
+          </View>
+          {acting === '/phone/kill' ? (
+            <ActivityIndicator color="#00d4ff" size="small" />
+          ) : (
+            <Text style={s.chevron}>›</Text>
+          )}
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          activeOpacity={0.6}
+          disabled={acting !== null}
+          onPress={confirmRestartService}
+          style={[s.actionRow, s.optRowBorder]}
+        >
+          <View style={s.actionLeft}>
+            <Text style={[s.actionIcon, s.actionIconDanger]}>⏻</Text>
+            <View style={s.actionText}>
+              <Text style={[s.actionLabel, s.actionLabelDanger]}>Reboot NanoClaw service</Text>
+              <Text style={s.actionSub}>Bounces all agents · last resort</Text>
+            </View>
+          </View>
+          {acting === '/phone/restart-service' ? (
+            <ActivityIndicator color="#ff4444" size="small" />
+          ) : (
+            <Text style={s.chevron}>›</Text>
+          )}
+        </TouchableOpacity>
+      </View>
+      <Text style={s.footnote}>
+        “Restart Nano” unsticks a frozen turn without touching other agents. “Reboot
+        service” is the bigger hammer — only if a restart didn’t help.
+      </Text>
+    </>
+  );
+
+  const noticeBanner = notice && (
+    <View
+      style={[
+        s.notice,
+        notice.kind === 'ok' && s.noticeOk,
+        notice.kind === 'warn' && s.noticeWarn,
+        notice.kind === 'err' && s.noticeErr,
+      ]}
+    >
+      <Text style={s.noticeText}>{notice.text}</Text>
+    </View>
+  );
+
   return (
     <SafeAreaView style={s.container}>
       <ScrollView
@@ -195,26 +325,20 @@ export default function SettingsScreen() {
         )}
 
         {state.phase === 'error' && (
-          <View style={s.centreState}>
-            <Text style={s.errorTitle}>Couldn't load model</Text>
-            <Text style={s.errorBody}>{state.message}</Text>
-          </View>
+          <>
+            {noticeBanner}
+            <View style={s.centreState}>
+              <Text style={s.errorTitle}>Couldn't load model</Text>
+              <Text style={s.errorBody}>{state.message}</Text>
+            </View>
+            {/* Panic buttons stay reachable even when the model read fails. */}
+            {systemControl}
+          </>
         )}
 
         {state.phase === 'data' && (
           <>
-            {notice && (
-              <View
-                style={[
-                  s.notice,
-                  notice.kind === 'ok' && s.noticeOk,
-                  notice.kind === 'warn' && s.noticeWarn,
-                  notice.kind === 'err' && s.noticeErr,
-                ]}
-              >
-                <Text style={s.noticeText}>{notice.text}</Text>
-              </View>
-            )}
+            {noticeBanner}
 
             <Text style={s.sectionTitle}>NANO MODEL</Text>
             <View style={s.card}>
@@ -291,6 +415,8 @@ export default function SettingsScreen() {
                 </Text>
               </>
             )}
+
+            {systemControl}
           </>
         )}
       </ScrollView>
@@ -367,6 +493,22 @@ const s = StyleSheet.create({
   optLabelCurrent: { color: '#fff', fontWeight: '600' },
   currentTag: { color: '#00d4ff', fontSize: 11, fontWeight: '700', letterSpacing: 0.5 },
   chevron: { color: '#444', fontSize: 22, fontWeight: '300' },
+
+  // System-control action rows
+  actionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 15,
+  },
+  actionLeft: { flexDirection: 'row', alignItems: 'center', gap: 12, flexShrink: 1 },
+  actionText: { flexShrink: 1 },
+  actionIcon: { color: '#00d4ff', fontSize: 20, width: 22, textAlign: 'center' },
+  actionIconDanger: { color: '#ff4444' },
+  actionLabel: { color: '#eee', fontSize: 16, fontWeight: '600' },
+  actionLabelDanger: { color: '#ff6b6b' },
+  actionSub: { color: '#555', fontSize: 12, marginTop: 2 },
 
   footnote: {
     color: '#444',
